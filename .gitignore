@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# raw/processed data (multi-GB CSVs + jsonl) — never belongs in git
+/Data/
+
+My_solution_after_camp/optuna_studies/
+My_solution_after_camp/optuna_studies_smoketest/
+My_solution_after_camp/models/
+My_solution_after_camp/models_smoketest/
+My_solution_after_camp/catboost_info/
