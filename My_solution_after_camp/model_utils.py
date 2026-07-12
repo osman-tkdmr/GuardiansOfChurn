@@ -132,12 +132,11 @@ def compute_pos_weight(y) -> float:
 
 
 def stratified_subsample_split(df_train: pd.DataFrame, target: str = "churn",
-                                subsample_n: int = 400_000, val_frac: float = 0.2, seed: int = SEED):
-    """Draw ONE stratified subsample + train/val split, to be reused by all 4 models' HPO."""
+                                subsample_n: int = 400_000, seed: int = SEED) -> pd.DataFrame:
+    """Draw ONE stratified subsample, to be split into CV folds inside objective_fn."""
     n = min(subsample_n, len(df_train))
     subsample, _ = train_test_split(df_train, train_size=n, stratify=df_train[target], random_state=seed)
-    sub_train, sub_val = train_test_split(subsample, test_size=val_frac, stratify=subsample[target], random_state=seed)
-    return sub_train.reset_index(drop=True), sub_val.reset_index(drop=True)
+    return subsample.reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------
@@ -411,28 +410,48 @@ def fit_one_model(model_name: str, params: dict, X_tr, y_tr, X_val, y_val, seed:
 # --------------------------------------------------------------------------
 # Optuna HPO
 # --------------------------------------------------------------------------
-def objective_fn(trial: optuna.Trial, model_name: str, X_tr, y_tr, X_val, y_val, seed: int = SEED) -> float:
+def objective_fn(trial: optuna.Trial, model_name: str, X, y, seed: int = SEED,
+                  cv_folds: int = 3) -> float:
+    """CV-mean AUC across cv_folds StratifiedKFold splits of the HPO subsample. Pruning is
+    per-fold (not per-epoch): MLP's per-epoch trial.report inside train_mlp would collide
+    step-indices across folds (fold 2's epoch 0 overwrites fold 1's epoch 0 in Optuna's flat
+    step->value dict), so every model is fit with trial=None per fold and the fold-mean AUC
+    is reported/pruned on once per fold instead."""
     params = PARAM_SUGGESTERS[model_name](trial)
-    fitted = fit_one_model(model_name, params, X_tr, y_tr, X_val, y_val, seed,
-                            trial=trial if model_name == "mlp" else None)
-    return roc_auc_score(y_val, fitted.predict_proba(X_val))
+    skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)
+    fold_aucs = []
+    for fold_idx, (tr_idx, val_idx) in enumerate(skf.split(X, y)):
+        X_tr, X_val = X.iloc[tr_idx], X.iloc[val_idx]
+        y_tr, y_val = y.iloc[tr_idx], y.iloc[val_idx]
+        fitted = fit_one_model(model_name, params, X_tr, y_tr, X_val, y_val, seed + fold_idx, trial=None)
+        fold_aucs.append(float(roc_auc_score(y_val, fitted.predict_proba(X_val))))
+
+        trial.report(float(np.mean(fold_aucs)), step=fold_idx)
+        if trial.should_prune():
+            raise optuna.TrialPruned()
+    return float(np.mean(fold_aucs))
 
 
-def run_hpo(model_name: str, segment: str, X_tr, y_tr, X_val, y_val, n_trials: int, seed: int = SEED) -> optuna.Study:
+def run_hpo(model_name: str, segment: str, X, y, n_trials: int,
+            cv_folds: int = 3, seed: int = SEED) -> optuna.Study:
     STUDIES_DIR.mkdir(parents=True, exist_ok=True)
-    study_name = f"{segment}_{model_name}"
+    # study name is versioned by cv_folds so old single-split-scored trials (from before the
+    # CV redesign) are never mixed into the new CV-mean trial history
+    study_name = f"{segment}_{model_name}_cv{cv_folds}"
     storage = f"sqlite:///{STUDIES_DIR / f'{study_name}.db'}"
     study = optuna.create_study(
         study_name=study_name, storage=storage, direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=seed),
-        pruner=optuna.pruners.MedianPruner(n_warmup_steps=5),
+        # n_warmup_steps is in units of "folds reported" now (was epoch-scale before the CV
+        # redesign) — with only cv_folds steps total, a value of 5 would never allow pruning
+        pruner=optuna.pruners.MedianPruner(n_warmup_steps=1),
         load_if_exists=True,
     )
     n_completed = sum(1 for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE)
     remaining = max(0, n_trials - n_completed)
     if remaining > 0:
         study.optimize(
-            lambda trial: objective_fn(trial, model_name, X_tr, y_tr, X_val, y_val, seed),
+            lambda trial: objective_fn(trial, model_name, X, y, seed, cv_folds),
             n_trials=remaining, show_progress_bar=False,
         )
     return study
@@ -451,11 +470,19 @@ def run_cv_oof(model_name: str, segment: str, X_train_full: pd.DataFrame, y_trai
     scores_path = out_dir / "fold_scores.json"
 
     if not force and oof_path.exists() and scores_path.exists() and (X_test is None or test_path.exists()):
-        return {
-            "oof_pred": np.load(oof_path),
-            "test_pred": np.load(test_path) if test_path.exists() else None,
-            "fold_scores": json.loads(scores_path.read_text()),
-        }
+        cached_oof = np.load(oof_path)
+        cached_test = np.load(test_path) if test_path.exists() else None
+        stale = cached_oof.shape[0] != len(X_train_full) or (
+            X_test is not None and cached_test is not None and cached_test.shape[0] != len(X_test)
+        )
+        if not stale:
+            return {
+                "oof_pred": cached_oof,
+                "test_pred": cached_test,
+                "fold_scores": json.loads(scores_path.read_text()),
+            }
+        print(f"[run_cv_oof] stale cache for {segment}/{model_name} "
+              f"(cached oof len={cached_oof.shape[0]}, expected {len(X_train_full)}) — recomputing")
 
     X = X_train_full.reset_index(drop=True)
     y = pd.Series(np.asarray(y_train_full)).reset_index(drop=True)
@@ -527,6 +554,33 @@ def evaluate_predictions(y_true, y_pred_proba) -> dict:
         "roc_auc": float(roc_auc_score(y_true, y_pred_proba)),
         "pr_auc": float(average_precision_score(y_true, y_pred_proba)),
     }
+
+
+def lift_and_precision_at_k(y_true, y_pred_proba, k_fractions: list[float] = [0.01, 0.05, 0.1, 0.2]) -> pd.DataFrame:
+    """Precision/recall/lift when targeting the top-k fraction of customers by predicted churn
+    risk — translates ROC-AUC/PR-AUC into a retention-campaign framing (how many actual churners
+    would a campaign targeting the top-k% riskiest customers capture, vs. targeting at random)."""
+    y_true = np.asarray(y_true)
+    y_pred_proba = np.asarray(y_pred_proba)
+    n = len(y_true)
+    order = np.argsort(-y_pred_proba)
+    y_sorted = y_true[order]
+    overall_rate = y_true.mean()
+
+    rows = []
+    for k in k_fractions:
+        n_targeted = max(1, int(round(k * n)))
+        targeted = y_sorted[:n_targeted]
+        n_churners_in_k = int(targeted.sum())
+        precision = n_churners_in_k / n_targeted
+        recall = n_churners_in_k / max(1, int(y_true.sum()))
+        lift = precision / overall_rate if overall_rate > 0 else np.nan
+        rows.append({
+            "k_fraction": k, "n_targeted": n_targeted,
+            "precision_at_k": precision, "recall_at_k": recall,
+            "lift": lift, "overall_churn_rate": float(overall_rate),
+        })
+    return pd.DataFrame(rows)
 
 
 def build_summary_table(all_segment_results: dict) -> pd.DataFrame:
